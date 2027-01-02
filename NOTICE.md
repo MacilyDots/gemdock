@@ -1,6 +1,6 @@
 # NOTICE
 
-GemDock v0.1 is an independent MIT-licensed implementation.
+GemDock v0.2.0 is an independent MIT-licensed implementation.
 
 Design references, all MIT-licensed at the time of writing:
 

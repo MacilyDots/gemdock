@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stdio MCP server for GemDock v0.1 (stdlib only, newline-delimited JSON-RPC)."""
+"""Stdio MCP server for GemDock v0.2.0 (stdlib only, newline-delimited JSON-RPC)."""
 
 from __future__ import annotations
 
@@ -29,13 +29,19 @@ from gemdock import (  # noqa: E402
 PROTOCOL_VERSION = "2024-11-05"
 SUPPORTED_PROTOCOL_VERSIONS = ("2024-11-05", "2025-03-26", "2025-06-18")
 SERVER_INFO = {"name": "gemdock", "version": VERSION}
+SERVER_INSTRUCTIONS = (
+    "仅在用户明确要求把任务派发给本机官方 Gemini 桌面端（Windows UIA，单窗口内多 Task 会话并行，默认 3 路、最高 5 路），"
+    "或查询、审批、取消已有 GemDock 任务时调用。"
+    "普通本地编程、检索或常规子任务请勿调用 gemdock，改用本会话工具或内置子智能体。"
+)
 
 TOOLS = [
     {
         "name": "dispatch",
         "description": (
-            "通过 Windows UI Automation 把新任务派发给本机官方 Gemini 桌面端的任务模式。"
-            "single-slot：所有项目串行；等待期间可同时用 status 查询。"
+            "通过 Windows UI Automation 把新任务派发给本机官方 Gemini 桌面端的任务模式（每次新开对话）。"
+            "并发：同一 Gemini 窗口内的多个 Task 会话可同时生成；默认 3 个并发槽，可用环境变量 GEMDOCK_MAX_CONCURRENT 调整为 1–5。"
+            "启动阶段用短时全局 UI 锁串行，发送后立即释放；超过并发上限的任务排队。不会打断已生成的其他会话，等待期间可同时用 status 查询。"
             "默认最多同步等待 145 秒，超时返回 running 与 task_id，不杀后台任务。"
         ),
         "inputSchema": {
@@ -55,8 +61,9 @@ TOOLS = [
     {
         "name": "followup",
         "description": (
-            "基于已有任务的结果开启下一轮任务（原生任务模式在新对话中执行，"
-            "会自动引用原任务的 result.md 作为上下文；不假装是同一会话内追问）。"
+            "继续同一任务：该任务线程距对话首条消息不足 24 小时时，会通过 Gemini 的“搜索对话内容”"
+            "按唯一任务标记切回原 Task 会话并在同一对话内续办；超过 24 小时或无法定位原对话时自动新开对话，"
+            "并引用原任务的 result.md 作为上下文。"
         ),
         "inputSchema": {
             "type": "object",
@@ -101,7 +108,10 @@ TOOLS = [
     },
     {
         "name": "cancel",
-        "description": "取消排队或运行中的 GemDock 任务；worker 会在下一个轮询点尝试停止当前 Gemini 生成并释放单槽锁。",
+        "description": (
+            "取消排队或运行中的 GemDock 任务；worker 会在下一个轮询点切到该任务的 Task 会话，"
+            "停止该会话的生成并释放并发槽位。"
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {"task_id": {"type": "string", "description": "任务 ID"}},
@@ -187,7 +197,7 @@ def _followup(args: dict) -> dict:
     if not origin:
         raise ValueError(f"找不到原任务：{conv_id}")
     if origin.get("status") != "done":
-        # allow follow-up on failed/timeout only if a partial result exists? Keep strict for v0.1.
+        # Allow follow-up on failed/timeout only if a partial result exists? Keep strict.
         raise ValueError(f"原任务尚未完成（status={origin.get('status')}），不能 followup")
     return _dispatch(args, kind="followup", origin_task=origin)
 
@@ -265,6 +275,7 @@ def handle(msg: dict) -> None:
                     "protocolVersion": chosen,
                     "capabilities": {"tools": {}},
                     "serverInfo": SERVER_INFO,
+                    "instructions": SERVER_INSTRUCTIONS,
                 },
             }
         )

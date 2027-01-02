@@ -464,11 +464,23 @@ class NativeGemini:
             try:
                 cls = e.CurrentClassName or ""
                 name = (e.CurrentName or "").strip()
+                if name in ("搜索对话内容", "Search conversations", "Search chats"):
+                    continue
                 if "ql-editor" in cls or any(k in name for k in ("为 Gemini 输入提示", "Ask Gemini", "Ask anything")):
                     return e
             except Exception:
                 continue
-        return edits[0] if edits else None
+        for e in edits:
+            try:
+                if (e.CurrentName or "").strip() not in (
+                    "搜索对话内容",
+                    "Search conversations",
+                    "Search chats",
+                ):
+                    return e
+            except Exception:
+                continue
+        return None
 
     def doc_element(self):
         docs = self._find_all(50030)
@@ -491,6 +503,208 @@ class NativeGemini:
             return tp.DocumentRange.GetText(-1) or ""
         except Exception:
             return ""
+
+    def conversation_contains(self, marker: str) -> bool:
+        """Whether the current Gemini conversation still shows a prior task marker."""
+        marker = str(marker or "").strip()
+        if not marker:
+            return False
+        # A search overlay can echo a marker from its query/results. Never treat
+        # that as proof that the conversation behind it is the task's own.
+        if self._search_edit() is not None:
+            return False
+        try:
+            return marker in self.doc_text()
+        except Exception:
+            return False
+
+    def _search_edit(self):
+        for e in self._find_all(50004):
+            try:
+                if (e.CurrentName or "").strip() in (
+                    "搜索对话内容",
+                    "Search conversations",
+                    "Search chats",
+                ):
+                    return e
+            except Exception:
+                pass
+        return None
+
+    def _close_search_overlay(self) -> bool:
+        if self._search_edit() is None:
+            return True
+        for nm, cls, e in self.buttons():
+            if nm not in ("关闭", "Close") or "WinCaptionButton" in (cls or ""):
+                continue
+            try:
+                if self._invoke(e):
+                    time.sleep(0.3)
+                    return self._search_edit() is None
+            except Exception:
+                pass
+            try:
+                with self._temporary_foreground():
+                    if self._real_mouse_click(e):
+                        time.sleep(0.3)
+                        return self._search_edit() is None
+            except Exception:
+                pass
+        return self._search_edit() is None
+
+    def _search_result_links(self) -> list:
+        out = []
+        for nm, cls, e in self.hyperlinks():
+            if not nm:
+                continue
+            if "x1n2onr6" not in (cls or "") or "gem-nav-list-item" in (cls or ""):
+                continue
+            out.append((nm, e))
+        return out
+
+    def _search_conversations(
+        self, query: str, timeout: float = 8.0, expected_text: str | None = None
+    ) -> list:
+        """Open the conversation search overlay, query it, and return result links."""
+        edit = self._search_edit()
+        already_open = edit is not None
+        if not already_open:
+            control = None
+            for nm, _cls, e in self.buttons() + self.hyperlinks():
+                if nm in ("搜索对话内容", "Search conversations", "Search chats"):
+                    control = e
+                    break
+            if control is None:
+                raise PageNotReady("找不到“搜索对话内容”入口")
+            invoked = False
+            try:
+                invoked = bool(self._invoke(control))
+            except Exception:
+                invoked = False
+            deadline = time.monotonic() + (1.5 if invoked else 0.0)
+            while edit is None and time.monotonic() < deadline:
+                time.sleep(0.2)
+                edit = self._search_edit()
+            if edit is None:
+                # Background Invoke can return success without opening the
+                # overlay on a conversation page. Fall back to a real click.
+                with self._temporary_foreground():
+                    self._real_mouse_click(control)
+                deadline = time.monotonic() + 5.0
+                while edit is None and time.monotonic() < deadline:
+                    time.sleep(0.2)
+                    edit = self._search_edit()
+            if edit is None:
+                raise PageNotReady("搜索对话内容面板未打开")
+        vp = _pattern(edit, 10002, self.UIA.IUIAutomationValuePattern)
+        if vp is None:
+            raise PageNotReady("搜索框不支持 ValuePattern")
+        vp.SetValue(query)
+        if already_open:
+            # Changing an already-open query may briefly leave the previous
+            # result links in the tree; give the web app a beat to refresh.
+            time.sleep(0.5)
+        expected = re.sub(r"\s+", " ", str(expected_text or "")).strip()
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            links = self._search_result_links()
+            if links:
+                if expected:
+                    filtered = [
+                        (nm, e)
+                        for nm, e in links
+                        if expected in re.sub(r"\s+", " ", nm or "")
+                    ]
+                    if filtered:
+                        return filtered
+                else:
+                    return links
+            time.sleep(0.25)
+        return []
+
+    def _try_search_query(
+        self, query: str, marker: str, timeout: float = 8.0, expected_text: str | None = None
+    ) -> bool:
+        try:
+            links = self._search_conversations(
+                query, timeout=min(6.0, timeout), expected_text=expected_text
+            )
+        except Exception:
+            return False
+        # A unique conversation marker normally yields one hit. Try a few in
+        # case the client ranks another conversation containing the same task
+        # id first, but only accept a conversation that actually has the marker.
+        for idx in range(min(3, len(links))):
+            if idx > 0:
+                try:
+                    links = self._search_conversations(
+                        query, timeout=4.0, expected_text=expected_text
+                    )
+                except Exception:
+                    break
+                if idx >= len(links):
+                    break
+            target = links[idx][1]
+            for method in ("real", "invoke"):
+                clicked = False
+                try:
+                    if method == "real":
+                        with self._temporary_foreground():
+                            clicked = bool(self._real_mouse_click(target))
+                    else:
+                        clicked = bool(self._invoke(target))
+                except Exception:
+                    clicked = False
+                if not clicked:
+                    continue
+                deadline = time.monotonic() + (4.0 if method == "real" else 2.0)
+                while time.monotonic() < deadline:
+                    if self._search_edit() is None and marker in self.doc_text():
+                        return True
+                    time.sleep(0.2)
+                # If the overlay closed without reaching the marker, we are on
+                # a different conversation; do not click blindly again.
+                if self._search_edit() is None:
+                    break
+        return False
+
+    def open_conversation(
+        self,
+        marker: str,
+        fallback_query: str | None = None,
+        timeout: float = 12.0,
+        expected_text: str | None = None,
+    ) -> bool:
+        """Switch the single Gemini window to the conversation containing marker.
+
+        The marker is a GDOCK-<task_id> token placed in each task prompt. It is
+        unique to the conversation that originally received that task, unlike
+        the bare task id which followup prompts also mention as their origin.
+        """
+        marker = str(marker or "").strip()
+        if not marker:
+            return False
+        with self._temporary_foreground():
+            if self._search_edit() is not None:
+                self._close_search_overlay()
+            if self._search_edit() is None and marker in self.doc_text():
+                return True
+            queries = [marker]
+            fallback = str(fallback_query or "").strip()
+            if fallback and fallback != marker:
+                queries.append(fallback)
+            for query in queries:
+                if self._search_edit() is not None:
+                    self._close_search_overlay()
+                if self._try_search_query(
+                    query, marker, timeout=timeout, expected_text=expected_text
+                ):
+                    if self._search_edit() is not None:
+                        self._close_search_overlay()
+                    return True
+            if self._search_edit() is not None:
+                self._close_search_overlay()
+            return False
 
     def editor_state(self) -> dict:
         edit = self.editor()
@@ -561,11 +775,13 @@ class NativeGemini:
         inv.Invoke()
         return True
 
-    def new_chat(self, timeout: float = 15.0) -> None:
+    def new_chat(self, timeout: float = 15.0, allow_busy: bool = False) -> None:
+        if self._search_edit() is not None:
+            self._close_search_overlay()
         if self._is_clean_landing():
             return
         stop_el, stop_nm = self.stop_button()
-        if stop_el is not None:
+        if stop_el is not None and not allow_busy:
             raise BusyError(f"Gemini 当前正在生成（{stop_nm}），不会打断")
 
         def _find_new_chat():
@@ -601,12 +817,24 @@ class NativeGemini:
             el2, _nm2 = _find_new_chat()
             if el2 is None:
                 raise PageNotReady("临时前置后找不到“发起新对话”控件")
+            invoked = False
             try:
-                if not self._invoke(el2):
-                    raise PageNotReady("“发起新对话”不支持 InvokePattern")
+                invoked = bool(self._invoke(el2))
             except Exception as exc:
-                raise PageNotReady(f"新建对话失败：{exc}") from exc
-            if _wait_landing(timeout):
+                invoked = False
+            if invoked and _wait_landing(min(2.0, timeout)):
+                return
+            # Background Invoke has been observed to report success without
+            # navigating this SPA. A real click while briefly foregrounded is
+            # the reliable path for switching away from a generating chat.
+            el3, _nm3 = _find_new_chat()
+            if el3 is None:
+                raise PageNotReady("临时前置后找不到“发起新对话”控件")
+            try:
+                clicked = bool(self._real_mouse_click(el3))
+            except Exception as exc:
+                clicked = False
+            if clicked and _wait_landing(timeout):
                 return
         raise PageNotReady("已点击新建对话，但页面没有回到可用的空白新对话")
 
@@ -856,6 +1084,22 @@ class NativeGemini:
             if ec2 is not None and self._folder_menu_items():
                 with contextlib.suppress(Exception):
                     ec2.Collapse()
+
+    def attached_folders(self) -> list[str]:
+        return [
+            (nm or "").strip()
+            for nm, cls, _e in self.buttons()
+            if "folder-chip" in (cls or "")
+        ]
+
+    def ensure_folder_attached(self, mount_path: str, timeout: float = 15.0) -> None:
+        """Skip reattaching only when exactly the target folder is already attached."""
+        mount_path = str(mount_path)
+        base = os.path.basename(os.path.normpath(mount_path)).lower()
+        chips = self.attached_folders()
+        if len(chips) == 1 and self._folder_item_matches(chips[0], mount_path, base):
+            return
+        self.attach_folder(mount_path, timeout=timeout)
 
     def _real_key_escape(self) -> bool:
         """Tap Escape via keybd_event (no physical text input)."""

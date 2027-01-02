@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""GemDock v0.1: native Windows Gemini desktop MCP/CLI sub-agent.
+"""GemDock v0.2.0: native Windows Gemini desktop MCP/CLI sub-agent.
 
-Native-only MVP. One Gemini window, one task at a time, real cross-process lock.
+Native-only MVP. One Gemini window hosts several Task conversations in parallel.
+Workers take one of N cross-process concurrency slots (default 3, max 5); a
+separate short UI-operation lock serializes foreground-sensitive actions.
 The worker and CLI share JSON state files under GEMDOCK_STATE_DIR or %LOCALAPPDATA%/GemDock.
 """
 
@@ -21,8 +23,14 @@ import sys
 import time
 from pathlib import Path
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 DEFAULT_TIMEOUT_MIN = 15.0
+CONVERSATION_TTL_HOURS = 24
+CONVERSATION_TTL_SECONDS = CONVERSATION_TTL_HOURS * 3600
+BUSY_WAIT_SECONDS = 60.0
+DEFAULT_MAX_CONCURRENT = 3
+MAX_CONCURRENT_LIMIT = 5
+MAX_CONCURRENT_ENV = "GEMDOCK_MAX_CONCURRENT"
 TASK_DIR_NAME = ".gemini-task"
 TERMINAL_STATUSES = ("done", "failed", "timeout", "cancelled", "incomplete")
 ACTIVE_STATUSES = ("connecting", "running", "cancelling", "needs_approval")
@@ -30,6 +38,22 @@ ACTIVE_STATUSES = ("connecting", "running", "cancelling", "needs_approval")
 
 class TaskCancelled(Exception):
     pass
+
+
+def conversation_marker(task_id: str) -> str:
+    """Unique token stored in a task's own prompt for conversation navigation."""
+    return f"GDOCK-{task_id}"
+
+
+def max_concurrent_tasks() -> int:
+    raw = (os.environ.get(MAX_CONCURRENT_ENV) or "").strip()
+    if not raw:
+        return DEFAULT_MAX_CONCURRENT
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_MAX_CONCURRENT
+    return max(1, min(value, MAX_CONCURRENT_LIMIT))
 
 
 def _utc_now() -> str:
@@ -186,7 +210,27 @@ def _write_json(path: Path, data: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}.{secrets.token_hex(3)}")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+    last_exc = None
+    # Status readers may briefly hold the target file open on Windows; an
+    # atomic replace then raises PermissionError. Retry briefly instead of
+    # letting a status poll kill the worker.
+    for attempt in range(20):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError as exc:
+            last_exc = exc
+            if attempt == 19:
+                break
+            time.sleep(min(0.05 * (attempt + 1), 0.25))
+        except Exception:
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+            raise
+    with contextlib.suppress(OSError):
+        tmp.unlink()
+    if last_exc is not None:
+        raise last_exc
 
 
 def _valid_task_id(task_id: str) -> bool:
@@ -297,10 +341,10 @@ def _pid_alive(pid: int | None) -> bool:
 
 
 class FileLock:
-    """Exclusive lock for the single native Gemini window."""
+    """Exclusive cross-process lock for one named state file."""
 
-    def __init__(self, task_id: str):
-        self.path = state_root() / "dispatch.lock"
+    def __init__(self, task_id: str, name: str = "dispatch.lock"):
+        self.path = state_root() / name
         self.task_id = task_id
         self.held = False
 
@@ -320,10 +364,11 @@ class FileLock:
         return False, ""
 
     def acquire(self, timeout: float | None = None, cancelled=None) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
         deadline = None if timeout is None else time.monotonic() + timeout
         while True:
             if cancelled is not None and cancelled():
-                raise TaskCancelled("任务在排队等待单槽锁时被取消")
+                raise TaskCancelled("任务在排队等待 Gemini 派发锁时被取消")
             try:
                 fd = os.open(str(self.path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
                 with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -347,7 +392,7 @@ class FileLock:
                         pass
                     continue
                 if deadline is not None and time.monotonic() >= deadline:
-                    raise TimeoutError("等待 Gemini 单槽派发锁超时")
+                    raise TimeoutError("等待 Gemini 派发锁超时")
                 time.sleep(0.25)
 
     def release(self) -> None:
@@ -360,6 +405,109 @@ class FileLock:
         except Exception:
             pass
         self.held = False
+
+
+def _slot_lock(task_id: str, index: int) -> FileLock:
+    return FileLock(task_id, name=f"slots/slot-{index}.lock")
+
+
+def _wait_for_legacy_dispatch(task_id: str, cancel_check) -> None:
+    """Wait out a task started by the old single-slot version before upgrading.
+
+    Old workers hold dispatch.lock for their whole task and do not know about
+    per-task markers or the UI lock. Letting them finish first avoids two
+    different schedulers operating the same Gemini window simultaneously.
+    """
+    legacy = state_root() / "dispatch.lock"
+    logged = False
+    while legacy.exists():
+        cancel_check()
+        info = _read_json(legacy)
+        try:
+            pid = int(info.get("pid") or 0)
+        except (TypeError, ValueError):
+            pid = 0
+        if not pid or not _pid_alive(pid):
+            return
+        if not logged:
+            _log(task_id, f"legacy single-slot worker pid={pid} active; waiting before taking a concurrency slot")
+            logged = True
+        time.sleep(0.25)
+
+
+def _acquire_slot(task_id: str, cancel_check):
+    """Wait for one of N concurrency slots and return (lock, index, limit)."""
+    while True:
+        cancel_check()
+        limit = max_concurrent_tasks()
+        for index in range(limit):
+            lock = _slot_lock(task_id, index)
+            try:
+                lock.acquire(timeout=0, cancelled=cancel_check)
+                return lock, index, limit
+            except TimeoutError:
+                continue
+        time.sleep(0.2)
+
+
+def _ui_lock(task_id: str) -> FileLock:
+    return FileLock(task_id, name="ui.lock")
+
+
+@contextlib.contextmanager
+def _ui_section(task_id: str, timeout: float | None = None, cancelled=None):
+    """Hold the short global UI lock; yield False when a timed acquire fails."""
+    lock = _ui_lock(task_id)
+    try:
+        lock.acquire(timeout=timeout, cancelled=cancelled)
+    except TimeoutError:
+        yield False
+        return
+    try:
+        yield True
+    finally:
+        lock.release()
+
+
+def _task_conversation_visible(backend, task_id: str) -> bool:
+    marker = conversation_marker(task_id)
+    checker = getattr(backend, "conversation_contains", None)
+    if not callable(checker):
+        return False
+    try:
+        return bool(checker(marker))
+    except Exception:
+        return False
+
+
+def _task_expected_text(task: dict) -> str:
+    """Brief excerpt shown in Gemini's search result for this task."""
+    try:
+        p = Path(str(task.get("brief_path") or ""))
+        raw = p.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    text = re.sub(r"\s+", " ", raw).strip()
+    return text[:48]
+
+
+def _navigate_to_task(backend, task_id: str) -> bool:
+    """Switch the shared Gemini window to this task's conversation if needed."""
+    if _task_conversation_visible(backend, task_id):
+        return True
+    opener = getattr(backend, "open_conversation", None)
+    if not callable(opener):
+        return False
+    marker = conversation_marker(task_id)
+    task = load_task(task_id, reconcile=False) or {}
+    expected = _task_expected_text(task)
+    try:
+        opened = bool(
+            opener(marker, fallback_query=task_id, expected_text=expected)
+        )
+    except Exception:
+        opened = False
+    return opened and _task_conversation_visible(backend, task_id)
 
 
 # --------------------------------------------------------------------------- #
@@ -376,6 +524,21 @@ def new_task_id() -> str:
 def _rel_to_mount(path: str, mount: str) -> str:
     rel = os.path.relpath(os.path.realpath(path), os.path.realpath(mount))
     return rel.replace("\\", "/")
+
+
+def _conversation_started_at(task: dict | None) -> float | None:
+    """Start time of the Gemini conversation that a task belongs to."""
+    if not task:
+        return None
+    raw = task.get("conversation_started_at")
+    if raw is None:
+        # Tasks created before conversation reuse tracking used sent_at.
+        raw = task.get("sent_at")
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if value > 0 else None
 
 
 def build_task_prompt(
@@ -397,8 +560,10 @@ def build_task_prompt(
         prev = f"{rel_dir}/.gemini-task/{origin_id}/result.md" if rel_dir else f".gemini-task/{origin_id}/result.md"
         prev = prev.replace("//", "/")
         head = (
-            f"【追问·新一轮任务】这是对上一轮任务（任务 ID：{origin_id}）的追问。"
-            f"上一轮结果在 {prev}，需要时可读取它了解上下文；若读取受限，直接按本轮说明执行。\n"
+            f"【任务续办·后续指令】这是同一任务线程（原任务 ID：{origin_id}）的后续指令。"
+            f"上一轮结果在 {prev}，需要时可读取它补充上下文；"
+            "若当前对话已有上一轮内容，请直接沿用对话上下文，不要重复已完成的工作；"
+            "若当前是新对话，请依据上一轮结果文件和本轮说明继续。\n"
         )
     brief = (brief_text or "").strip()
     if brief:
@@ -408,13 +573,20 @@ def build_task_prompt(
         )
     else:
         brief_block = f"请读取 {rel_dir + '/' if rel_dir else ''}.gemini-task/{task_id}/brief.md 并照做。\n\n"
+    continuation = (
+        "（同一任务的后续指令：沿用当前对话中已有的上下文，不要重复已完成的工作；"
+        "本轮结果写入本轮新的 result.md。）"
+        if origin_task
+        else "（独立新任务：忽略本对话此前所有历史消息，仅按本轮任务说明执行）"
+    )
+    marker_line = f"\n\n【GemDock 会话标记：{conversation_marker(task_id)}】"
     if same:
         result_ref = f".gemini-task/{task_id}/result.md"
         return (
             f"{head}{brief_block}工作目录是 {proj_canon}。"
             f"请分批把进度写入 {result_ref}，每做完一项追加，"
             f"全部做完最后一行单独写 DONE；回合结束前先写当前进度，未全部完成不要写 DONE。"
-            "（独立新任务：忽略本对话此前所有历史消息，仅按本轮任务说明执行）"
+            f"{continuation}{marker_line}"
         )
     rel_task = f"{rel_dir}/.gemini-task/{task_id}" if rel_dir else f".gemini-task/{task_id}"
     result_ref = f"{rel_task}/result.md"
@@ -422,8 +594,38 @@ def build_task_prompt(
         f"{head}{brief_block}项目工作目录是 {rel_dir}（绝对路径 {proj_canon}），仅在该目录内读写。"
         f"请分批把进度写入 {result_ref}，"
         f"每做完一项追加，全部做完最后一行单独写 DONE；回合结束前先写当前进度，"
-        "未全部完成不要写 DONE。（独立新任务：忽略本对话此前所有历史消息，仅按本轮任务说明执行）"
+        f"未全部完成不要写 DONE。{continuation}{marker_line}"
     )
+
+
+def _can_reuse_conversation(
+    task: dict,
+    origin_task: dict | None,
+    backend,
+    *,
+    now: float | None = None,
+) -> tuple[bool, str]:
+    """Reuse only a verified current conversation of the same task thread."""
+    if task.get("kind") != "followup" or not origin_task:
+        return False, "new_task"
+    started = _conversation_started_at(origin_task)
+    if started is None:
+        return False, "conversation_start_unknown"
+    now = time.time() if now is None else now
+    if now - started >= CONVERSATION_TTL_SECONDS:
+        return False, "ttl_expired"
+    checker = getattr(backend, "conversation_contains", None)
+    if not callable(checker):
+        return False, "backend_cannot_verify_conversation"
+    origin_id = str(origin_task.get("task_id") or "")
+    marker = conversation_marker(origin_id) if origin_id else ""
+    try:
+        visible = bool(marker and checker(marker))
+    except Exception:
+        visible = False
+    if not visible:
+        return False, "origin_not_in_current_conversation"
+    return True, "same_conversation"
 
 
 def create_task(
@@ -480,12 +682,20 @@ def create_task(
         "prompt_path": str(prompt_path),
         "result_path": str(result_path),
         "conv_id": task_id,
+        "conversation_id": (
+            (origin_task.get("conversation_id") or origin_task.get("task_id"))
+            if origin_task
+            else task_id
+        ),
+        "conversation_started_at": _conversation_started_at(origin_task) if origin_task else None,
+        "reused_conversation": False,
         "created_at": _utc_now(),
         "updated_at": _utc_now(),
         "timeout_min": float(timeout_min),
         "idle_grace_sec": float(idle_grace_sec),
         "origin_task": (origin_task or {}).get("task_id", ""),
         "pid": None,
+        "slot_index": None,
         "exit_code": None,
         "error": "",
         "approval": None,
@@ -592,13 +802,54 @@ def _capture_ui_diagnostics(backend, task_id: str, *, refresh: bool) -> dict:
     return out
 
 
+def _wait_for_gemini_idle(backend, task_id: str, cancel_check) -> bool:
+    """Wait out transient post-task busy without holding Gemini foreground."""
+    deadline = time.monotonic() + BUSY_WAIT_SECONDS
+    next_refresh = 0.0
+    logged = False
+    while True:
+        cancel_check()
+        try:
+            busy = bool(backend.is_busy())
+        except Exception:
+            busy = True
+        if not busy:
+            if logged:
+                _log(task_id, "Gemini idle after busy wait")
+            return True
+        if not logged:
+            _log(task_id, f"Gemini busy on target conversation; waiting up to {BUSY_WAIT_SECONDS:g}s for idle")
+            logged = True
+        now = time.monotonic()
+        if now >= next_refresh:
+            refresh = getattr(backend, "refresh_foreground", None)
+            if callable(refresh):
+                try:
+                    refresh(settle=0.5)
+                except Exception as exc:
+                    _log(task_id, f"busy-wait refresh failed: {exc}")
+                next_refresh = time.monotonic() + 10.0
+                try:
+                    busy = bool(backend.is_busy())
+                except Exception:
+                    busy = True
+                if not busy:
+                    _log(task_id, "Gemini idle after busy wait")
+                    return True
+            else:
+                next_refresh = now + 10.0
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.5)
+
+
 def run_task(task_id: str, backend_factory=None) -> None:
-    """Run one task inside its own process (or with a fake backend in tests)."""
+    """Run one task inside its own worker process."""
     task = load_task(task_id)
     if not task:
         _log(task_id, "task not found")
         return
-    lock = FileLock(task_id)
+    slot = None
     backend = None
     cancel_file = cancel_path(task_id)
 
@@ -607,74 +858,161 @@ def run_task(task_id: str, backend_factory=None) -> None:
             raise TaskCancelled("任务已被用户取消")
 
     try:
-        lock.acquire(cancelled=lambda: cancel_file.exists())
+        _wait_for_legacy_dispatch(task_id, lambda: cancel_file.exists())
+        slot, slot_index, limit = _acquire_slot(task_id, lambda: cancel_file.exists())
         update_task(
             task_id,
             status="connecting",
             pid=os.getpid(),
             started_at=time.time(),
+            slot_index=slot_index,
             approval=None,
             error="",
         )
-        _log(task_id, "acquired single-slot lock; connecting native Gemini")
-        if backend_factory is None:
-            from gemdock_uia import NativeGemini
-
-            backend = NativeGemini(state_root())
-        else:
-            backend = backend_factory()
-        backend.connect(warm=True, timeout=15.0)
-        _log(task_id, "connected via UIA (AutoSetFocus=0)")
-        # Hold one foreground session for the whole launch sequence instead of
-        # briefly flashing the window for each helper. NativeGemini's nested
-        # _temporary_foreground calls detect Gemini is already in front and do
-        # not restore until this outer session exits.
-        fg_session = (
-            backend.foreground_session()
-            if hasattr(backend, "foreground_session")
-            else contextlib.nullcontext()
+        _log(task_id, f"acquired concurrency slot {slot_index + 1}/{limit}; connecting native Gemini")
+        origin_task = (
+            load_task(str(task.get("origin_task") or ""), reconcile=False)
+            if task.get("origin_task")
+            else None
         )
-        with fg_session:
-            if hasattr(backend, "refresh_foreground"):
-                # Background Chromium can report a stale "generating" button
-                # after the previous task completed; one activation flushes it.
-                backend.refresh_foreground()
-                _log(task_id, "UI state refreshed")
-            check_cancel()
-            st = backend.editor_state()
-            if not st.get("blank"):
-                from gemdock_uia import DraftPresent
+        with _ui_section(task_id, cancelled=lambda: cancel_file.exists()):
+            if backend_factory is None:
+                from gemdock_uia import NativeGemini
 
-                raise DraftPresent("Gemini 输入框当前有未发送草稿，派发前已中止以保护草稿")
-            check_cancel()
-            if backend.is_busy():
-                from gemdock_uia import BusyError
+                backend = NativeGemini(state_root())
+            else:
+                backend = backend_factory()
+            backend.connect(warm=True, timeout=15.0)
+            _log(task_id, "connected via UIA (AutoSetFocus=0)")
+            # One foreground session covers the launch sequence. The global UI
+            # lock is released immediately after sending so other conversations
+            # can be launched while this one generates in the background.
+            fg_session = (
+                backend.foreground_session()
+                if hasattr(backend, "foreground_session")
+                else contextlib.nullcontext()
+            )
+            with fg_session:
+                if hasattr(backend, "refresh_foreground"):
+                    backend.refresh_foreground()
+                    _log(task_id, "UI state refreshed")
+                check_cancel()
+                st = backend.editor_state()
+                if not st.get("blank"):
+                    from gemdock_uia import DraftPresent
 
-                raise BusyError("Gemini 当前正在生成回答，已中止；不会打断用户")
-            update_task(task_id, status="running")
-            backend.new_chat()
-            _log(task_id, "new chat opened")
-            check_cancel()
-            backend.ensure_task_mode()
-            _log(task_id, "task mode ensured")
-            check_cancel()
-            backend.attach_folder(task.get("mount_dir") or "")
-            _log(task_id, f"folder attached: {task.get('mount_dir')}")
-            check_cancel()
-            # Re-check after navigation: never overwrite a draft.
-            st2 = backend.editor_state()
-            if not st2.get("blank"):
-                from gemdock_uia import DraftPresent
+                    raise DraftPresent("Gemini 输入框当前有未发送草稿，派发前已中止以保护草稿")
+                check_cancel()
+                reuse = False
+                reason = "new_task"
+                if task.get("kind") == "followup" and origin_task:
+                    started = _conversation_started_at(origin_task)
+                    origin_id = str(origin_task.get("task_id") or "")
+                    prompt_path = Path(str(origin_task.get("prompt_path") or ""))
+                    marker_supported = False
+                    if origin_id and prompt_path.is_file():
+                        try:
+                            marker_supported = conversation_marker(origin_id) in prompt_path.read_text(
+                                encoding="utf-8", errors="replace"
+                            )
+                        except OSError:
+                            marker_supported = False
+                    if (
+                        started is not None
+                        and time.time() - started < CONVERSATION_TTL_SECONDS
+                        and origin_id
+                        and marker_supported
+                    ):
+                        if not _task_conversation_visible(backend, origin_id):
+                            opener = getattr(backend, "open_conversation", None)
+                            opened = False
+                            if callable(opener):
+                                try:
+                                    opened = bool(
+                                        opener(
+                                            conversation_marker(origin_id),
+                                            fallback_query=origin_id,
+                                            expected_text=_task_expected_text(origin_task or {}),
+                                        )
+                                    )
+                                except Exception as exc:
+                                    _log(task_id, f"conversation navigation failed: {exc}")
+                            _log(task_id, f"origin conversation navigation: {opened}")
+                        reuse, reason = _can_reuse_conversation(task, origin_task, backend)
+                    else:
+                        if started is None:
+                            reason = "conversation_start_unknown"
+                        elif time.time() - started >= CONVERSATION_TTL_SECONDS:
+                            reason = "ttl_expired"
+                        else:
+                            reason = "origin_marker_missing"
+                _log(task_id, f"conversation reuse decision: {reuse} reason={reason}")
+                update_task(task_id, status="running")
+                now = time.time()
+                if reuse:
+                    thread_id = str(
+                        (origin_task or {}).get("conversation_id")
+                        or (origin_task or {}).get("task_id")
+                        or task_id
+                    )
+                    started = _conversation_started_at(origin_task) or now
+                    update_task(
+                        task_id,
+                        conversation_id=thread_id,
+                        conversation_started_at=started,
+                        reused_conversation=True,
+                    )
+                    _log(task_id, f"reusing conversation {thread_id}")
+                    if not _wait_for_gemini_idle(backend, task_id, check_cancel):
+                        from gemdock_uia import BusyError
 
-                raise DraftPresent("新对话输入框不是空白，为保护草稿已中止")
-            prompt = Path(task["prompt_path"]).read_text(encoding="utf-8")
-            try:
-                backend.send_prompt(prompt, cancel_check=lambda: cancel_file.exists())
-            except Exception as exc:
-                if isinstance(exc, TaskCancelled) or type(exc).__name__ == "OperationCancelled":
-                    raise TaskCancelled(str(exc)) from exc
-                raise
-            update_task(task_id, sent_at=time.time())
+                        raise BusyError(
+                            f"目标 Gemini 会话正在生成回答；等待 {BUSY_WAIT_SECONDS:g}s 后仍繁忙，已中止；不会打断用户"
+                        )
+                else:
+                    # Another conversation may be generating while we open a
+                    # fresh Task conversation in the same Gemini window.
+                    backend.new_chat(allow_busy=True)
+                    _log(task_id, "new chat opened")
+                    update_task(
+                        task_id,
+                        conversation_id=task_id,
+                        conversation_started_at=now,
+                        reused_conversation=False,
+                    )
+                    check_cancel()
+                    backend.ensure_task_mode()
+                    _log(task_id, "task mode ensured")
+                    if backend.is_busy():
+                        if hasattr(backend, "refresh_foreground"):
+                            backend.refresh_foreground(settle=0.5)
+                        if backend.is_busy():
+                            from gemdock_uia import BusyError
+
+                            raise BusyError("新建对话后界面仍显示正在生成，未发送任务")
+                check_cancel()
+                ensure_folder = getattr(backend, "ensure_folder_attached", None)
+                if callable(ensure_folder):
+                    ensure_folder(task.get("mount_dir") or "")
+                else:
+                    backend.attach_folder(task.get("mount_dir") or "")
+                _log(task_id, f"folder scope ensured: {task.get('mount_dir')}")
+                check_cancel()
+                # Never overwrite a draft in the target conversation.
+                st2 = backend.editor_state()
+                if not st2.get("blank"):
+                    from gemdock_uia import DraftPresent
+
+                    raise DraftPresent("目标对话输入框不是空白，为保护草稿已中止")
+                prompt = Path(task["prompt_path"]).read_text(encoding="utf-8")
+                try:
+                    backend.send_prompt(prompt, cancel_check=lambda: cancel_file.exists())
+                except Exception as exc:
+                    if isinstance(exc, TaskCancelled) or type(exc).__name__ == "OperationCancelled":
+                        raise TaskCancelled(str(exc)) from exc
+                    raise
+                update_task(task_id, sent_at=time.time())
+
         _log(task_id, "prompt sent; waiting for result.md")
         result_path = Path(task["result_path"])
         deadline = time.time() + float(task.get("timeout_min") or DEFAULT_TIMEOUT_MIN) * 60.0
@@ -686,70 +1024,85 @@ def run_task(task_id: str, backend_factory=None) -> None:
         while True:
             if cancel_file.exists():
                 now = time.time()
-                card = None
+                navigated_ok = False
                 stop_ok = True
-                try:
-                    card = backend.confirmation_card()
-                except Exception as exc:
-                    _log(task_id, f"cancel card check failed: {exc}")
-                if card and card.get("negative"):
-                    try:
-                        backend.approve(card["negative"][0])
-                    except Exception as exc:
-                        _log(task_id, f"cancel deny click failed: {exc}")
-                else:
-                    if hasattr(backend, "stop_generation"):
+                with _ui_section(task_id, timeout=0.5) as got:
+                    if got:
                         try:
-                            stopped = backend.stop_generation(timeout=10.0)
-                            if not stopped:
+                            if hasattr(backend, "refresh_foreground"):
+                                backend.refresh_foreground(settle=0.5)
+                            own = _task_conversation_visible(backend, task_id)
+                            if not own:
+                                own = _navigate_to_task(backend, task_id)
+                                if own:
+                                    _log(task_id, "cancel: navigated to task conversation")
+                            if own:
+                                navigated_ok = True
+                                card = backend.confirmation_card()
+                                if card and card.get("negative"):
+                                    try:
+                                        backend.approve(card["negative"][0])
+                                    except Exception as exc:
+                                        _log(task_id, f"cancel deny click failed: {exc}")
+                                elif hasattr(backend, "stop_generation"):
+                                    try:
+                                        stopped = backend.stop_generation(timeout=10.0)
+                                        if not stopped:
+                                            stop_ok = False
+                                        _log(task_id, f"stop_generation result: {stopped}")
+                                    except Exception as exc:
+                                        stop_ok = False
+                                        _log(task_id, f"stop_generation error: {exc}")
+                                if hasattr(backend, "refresh_foreground"):
+                                    backend.refresh_foreground(settle=0.5)
+                                if not _task_conversation_visible(backend, task_id):
+                                    stop_ok = False
+                                blocking = not stop_ok
+                                try:
+                                    if backend.confirmation_card() is not None:
+                                        blocking = True
+                                except Exception:
+                                    blocking = True
+                                try:
+                                    if backend.is_busy():
+                                        blocking = True
+                                except Exception:
+                                    blocking = True
+                                try:
+                                    if hasattr(backend, "stop_confirmation_pending") and backend.stop_confirmation_pending():
+                                        blocking = True
+                                except Exception:
+                                    blocking = True
+                                if not blocking:
+                                    update_task(
+                                        task_id,
+                                        status="cancelled",
+                                        exit_code=130,
+                                        error="用户取消",
+                                        approval=None,
+                                        completed_at=now,
+                                    )
+                                    _log(task_id, "cancelled by user; generation/confirmation card is idle")
+                                    return
+                            else:
                                 stop_ok = False
-                            _log(task_id, f"stop_generation result: {stopped}")
+                                _log(task_id, "cancel pending: task conversation not visible; will retry")
                         except Exception as exc:
                             stop_ok = False
-                            _log(task_id, f"stop_generation error: {exc}")
-                # Refresh again before deciding whether the slot can be
-                # released; background UIA may not reflect the just-clicked stop.
-                if hasattr(backend, "refresh_foreground"):
-                    try:
-                        backend.refresh_foreground(settle=0.5)
-                    except Exception as exc:
-                        _log(task_id, f"cancel refresh failed: {exc}")
-                blocking = not stop_ok
-                try:
-                    if backend.confirmation_card() is not None:
-                        blocking = True
-                except Exception:
-                    blocking = True
-                try:
-                    if backend.is_busy():
-                        blocking = True
-                except Exception:
-                    blocking = True  # cannot determine: keep the slot locked
-                try:
-                    if hasattr(backend, "stop_confirmation_pending") and backend.stop_confirmation_pending():
-                        blocking = True
-                except Exception:
-                    blocking = True
-                if not blocking:
-                    update_task(
-                        task_id,
-                        status="cancelled",
-                        exit_code=130,
-                        error="用户取消",
-                        approval=None,
-                        completed_at=now,
-                    )
-                    _log(task_id, "cancelled by user; generation/confirmation card is idle")
-                    return
+                            _log(task_id, f"cancel attempt failed: {exc}")
                 update_task(
                     task_id,
                     status="cancelling",
                     approval=None,
-                    error="取消中：Gemini 仍在生成、停止确认框或审批卡尚未关闭；继续持有单槽锁",
+                    error=(
+                        "取消中：Gemini 仍在生成、停止确认框或审批卡尚未关闭"
+                        if navigated_ok
+                        else "取消中：正在定位并切换到该任务的 Task 会话"
+                    ),
                 )
                 if now - last_cancel_log >= 5:
                     last_cancel_log = now
-                    _log(task_id, "cancel pending; still busy, stop-confirmation dialog or approval card visible")
+                    _log(task_id, "cancel pending; still busy/stop-confirmation/approval card or conversation not located")
                 time.sleep(1.0)
                 continue
             if result_is_done(result_path):
@@ -767,7 +1120,15 @@ def run_task(task_id: str, backend_factory=None) -> None:
                 return
             now = time.time()
             if now >= deadline:
-                diag = _capture_ui_diagnostics(backend, task_id, refresh=True)
+                diag = {}
+                if _task_conversation_visible(backend, task_id):
+                    with _ui_section(task_id, timeout=0.5) as got:
+                        if got:
+                            try:
+                                if _task_conversation_visible(backend, task_id):
+                                    diag = _capture_ui_diagnostics(backend, task_id, refresh=True)
+                            except Exception as exc:
+                                _log(task_id, f"timeout diagnostics failed: {exc}")
                 update_task(
                     task_id,
                     status="timeout",
@@ -780,56 +1141,65 @@ def run_task(task_id: str, backend_factory=None) -> None:
                 _log(task_id, "timeout waiting for result.md")
                 return
             card = None
-            try:
-                card = backend.confirmation_card()
-            except Exception as exc:
-                _log(task_id, f"confirmation card check failed: {exc}")
             current = load_task(task_id) or task
-            ap = action_path(task_id)
-            if card:
-                if current.get("status") != "needs_approval":
-                    update_task(task_id, status="needs_approval", approval=card)
-                    current = load_task(task_id) or current
-                    _log(task_id, f"needs approval: {card.get('buttons')}")
-                if ap.is_file():
-                    action = _read_json(ap)
-                    try:
-                        ap.unlink()
-                    except OSError:
-                        pass
-                    button = str(action.get("button") or "")
-                    if button not in (card.get("buttons") or []):
-                        _log(task_id, f"ignored invalid approval button: {button!r}")
-                    else:
+            if _task_conversation_visible(backend, task_id):
+                with _ui_section(task_id, timeout=0.75) as got:
+                    if got:
                         try:
-                            ok = backend.approve(button)
+                            if _task_conversation_visible(backend, task_id):
+                                card = backend.confirmation_card()
+                                current = load_task(task_id) or task
+                                if card:
+                                    if current.get("status") != "needs_approval":
+                                        update_task(task_id, status="needs_approval", approval=card)
+                                        current = load_task(task_id) or current
+                                        _log(task_id, f"needs approval: {card.get('buttons')}")
+                                    ap = action_path(task_id)
+                                    if ap.is_file():
+                                        action = _read_json(ap)
+                                        try:
+                                            ap.unlink()
+                                        except OSError:
+                                            pass
+                                        button = str(action.get("button") or "")
+                                        if button not in (card.get("buttons") or []):
+                                            _log(task_id, f"ignored invalid approval button: {button!r}")
+                                        else:
+                                            try:
+                                                ok = backend.approve(button)
+                                            except Exception as exc:
+                                                ok = False
+                                                _log(task_id, f"approve click error: {exc}")
+                                            if ok:
+                                                if button in (card.get("negative") or []):
+                                                    update_task(
+                                                        task_id,
+                                                        status="failed",
+                                                        exit_code=19,
+                                                        error=f"用户拒绝/取消确认卡（{button}）",
+                                                        approval=None,
+                                                        completed_at=time.time(),
+                                                    )
+                                                    _log(task_id, f"negative confirmation clicked: {button}")
+                                                    return
+                                                update_task(task_id, status="running", approval=None)
+                                                _log(task_id, f"approval clicked: {button}")
+                                            else:
+                                                _log(task_id, f"approval button click failed: {button}")
+                                else:
+                                    if current.get("status") == "needs_approval":
+                                        update_task(task_id, status="running", approval=None)
+                                        _log(task_id, "confirmation card disappeared; resumed wait")
+                                    if action_path(task_id).is_file():
+                                        try:
+                                            action_path(task_id).unlink()
+                                        except OSError:
+                                            pass
                         except Exception as exc:
-                            ok = False
-                            _log(task_id, f"approve click error: {exc}")
-                        if ok:
-                            if button in (card.get("negative") or []):
-                                update_task(
-                                    task_id,
-                                    status="failed",
-                                    exit_code=19,
-                                    error=f"用户拒绝/取消确认卡（{button}）",
-                                    approval=None,
-                                    completed_at=time.time(),
-                                )
-                                _log(task_id, f"negative confirmation clicked: {button}")
-                                return
-                            update_task(task_id, status="running", approval=None)
-                            _log(task_id, f"approval clicked: {button}")
-                        else:
-                            _log(task_id, f"approval button click failed: {button}")
-            else:
-                if current.get("status") == "needs_approval":
-                    update_task(task_id, status="running", approval=None)
-                    _log(task_id, "confirmation card disappeared; resumed wait")
+                            _log(task_id, f"confirmation card check failed: {exc}")
             # Optional UX guard: never mark a DONE-less partial result as success.
-            # Trigger from result.md's own mtime silence, then briefly foreground
-            # once for a fresh busy/card check; background UIA can keep showing a
-            # stale Stop button after generation has actually finished.
+            # In multi-conversation mode it only checks the task's own visible
+            # conversation; a background task is left to the normal timeout/DONE path.
             if card is None and result_path.is_file() and idle_grace_sec > 0:
                 try:
                     result_mtime = result_path.stat().st_mtime
@@ -840,8 +1210,6 @@ def run_task(task_id: str, backend_factory=None) -> None:
                     if result_mtime != last_result_mtime:
                         last_result_mtime = result_mtime
                         last_idle_check_at = 0.0
-                    # Re-check at most once per idle_grace_sec of continued
-                    # silence while Gemini is still genuinely busy.
                     due = quiet_for >= idle_grace_sec and (
                         last_idle_check_at <= 0.0 or now - last_idle_check_at >= idle_grace_sec
                     )
@@ -850,24 +1218,36 @@ def run_task(task_id: str, backend_factory=None) -> None:
                         still_busy = True
                         fresh_card = None
                         stop_dialog = False
-                        try:
-                            if hasattr(backend, "refresh_foreground"):
-                                backend.refresh_foreground(settle=0.5)
-                            fresh_card = backend.confirmation_card()
-                            if hasattr(backend, "stop_confirmation_pending"):
-                                stop_dialog = bool(backend.stop_confirmation_pending())
-                            still_busy = bool(backend.is_busy())
-                        except Exception as exc:
-                            _log(task_id, f"idle_grace foreground confirmation failed: {exc}")
+                        own_grace = _task_conversation_visible(backend, task_id)
+                        if own_grace:
+                            with _ui_section(task_id, timeout=0.75) as got:
+                                if got:
+                                    try:
+                                        if _task_conversation_visible(backend, task_id):
+                                            if hasattr(backend, "refresh_foreground"):
+                                                backend.refresh_foreground(settle=0.5)
+                                            if _task_conversation_visible(backend, task_id):
+                                                fresh_card = backend.confirmation_card()
+                                                if hasattr(backend, "stop_confirmation_pending"):
+                                                    stop_dialog = bool(backend.stop_confirmation_pending())
+                                                still_busy = bool(backend.is_busy())
+                                            else:
+                                                own_grace = False
+                                        else:
+                                            own_grace = False
+                                    except Exception as exc:
+                                        _log(task_id, f"idle_grace foreground confirmation failed: {exc}")
+                        if not own_grace:
+                            still_busy = True
                         if (not still_busy) and fresh_card is None and not stop_dialog:
-                            diag = _capture_ui_diagnostics(backend, task_id, refresh=False)
+                            diag = _capture_ui_diagnostics(backend, task_id, refresh=False) if own_grace else {}
                             update_task(
                                 task_id,
                                 status="incomplete",
                                 exit_code=16,
                                 error=(
                                     f"result.md 已静默 {idle_grace_sec:g}s 但末行不是 DONE；"
-                                    "前置确认 Gemini 空闲后保留部分结果，不判成功，释放单槽"
+                                    "前置确认 Gemini 空闲后保留部分结果，不判成功，释放并发槽位"
                                 ),
                                 approval=None,
                                 completed_at=now,
@@ -877,7 +1257,7 @@ def run_task(task_id: str, backend_factory=None) -> None:
                             return
                         _log(
                             task_id,
-                            f"idle_grace check skipped: busy={still_busy} "
+                            f"idle_grace check skipped: own_conversation={own_grace} busy={still_busy} "
                             f"card={bool(fresh_card)} stop_dialog={stop_dialog}",
                         )
                 else:
@@ -907,8 +1287,8 @@ def run_task(task_id: str, backend_factory=None) -> None:
             action_path(task_id).unlink()
         with _suppress():
             cancel_path(task_id).unlink()
-        lock.release()
-
+        if slot is not None:
+            slot.release()
 
 class _suppress:
     def __enter__(self):
@@ -941,7 +1321,11 @@ def describe_task(task: dict, include_result: bool = True, max_result_chars: int
             "task_id",
             "kind",
             "conv_id",
+            "conversation_id",
+            "conversation_started_at",
+            "reused_conversation",
             "status",
+            "slot_index",
             "dir",
             "mount_dir",
             "result_path",
@@ -1002,7 +1386,7 @@ def cancel_task(task_id: str) -> dict:
     if task.get("status") in TERMINAL_STATUSES:
         return {"ok": True, "task_id": task_id, "status": task.get("status"), "message": "任务已是终态"}
     _write_json(cancel_path(task_id), {"task_id": task_id, "created_at": _utc_now(), "pid": os.getpid()})
-    return {"ok": True, "task_id": task_id, "status": "cancelling", "message": "取消请求已写入；worker 会在下一个轮询点停止生成并释放锁"}
+    return {"ok": True, "task_id": task_id, "status": "cancelling", "message": "取消请求已写入；worker 会在下一个轮询点切到该任务会话并停止生成，随后释放并发槽位"}
 
 
 # --------------------------------------------------------------------------- #
@@ -1100,9 +1484,21 @@ def _finish_cli_submit(task: dict, args, wait_seconds: float | None) -> int:
     tid = task["task_id"]
     if getattr(args, "background", False):
         if args.json:
-            _print_json({"ok": True, "task_id": tid, "conv_id": task["conv_id"], "status": "queued", "result_path": task["result_path"]})
+            _print_json(
+                {
+                    "ok": True,
+                    "task_id": tid,
+                    "conv_id": task["conv_id"],
+                    "conversation_id": task.get("conversation_id"),
+                    "status": "queued",
+                    "result_path": task["result_path"],
+                }
+            )
         else:
-            print(f"task_id={tid} conv_id={task['conv_id']} status=queued")
+            print(
+                f"task_id={tid} conv_id={task['conv_id']} "
+                f"conversation_id={task.get('conversation_id', '')} status=queued"
+            )
         return 0
     t = wait_for_task(tid, wait_seconds=wait_seconds, stop_on_approval=True)
     status = t.get("status")
@@ -1234,7 +1630,7 @@ def cmd_cancel(args) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="gemdock", description="GemDock v0.1 native Windows Gemini desktop sub-agent")
+    p = argparse.ArgumentParser(prog="gemdock", description="GemDock v0.2.0 native Windows Gemini desktop sub-agent")
     p.add_argument("--version", action="version", version=VERSION)
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -1252,7 +1648,7 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--json", action="store_true")
     r.set_defaults(func=cmd_resolve_mount)
 
-    d = sub.add_parser("dispatch", help="派发任务到原生 Gemini 任务模式")
+    d = sub.add_parser("dispatch", help="派发新任务到原生 Gemini 任务模式（新对话）")
     d.add_argument("--dir", required=True)
     d.add_argument("--brief", help="任务书文件路径")
     d.add_argument("--brief-text", help="任务书正文（与 --brief 二选一）")
@@ -1263,7 +1659,7 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--json", action="store_true")
     d.set_defaults(func=cmd_dispatch)
 
-    f = sub.add_parser("followup", help="基于原任务结果开新一轮任务")
+    f = sub.add_parser("followup", help="继续同一任务（24h 内且当前对话可确认时复用，否则新对话）")
     f.add_argument("--conv-id", help="原任务 ID / conv_id")
     f.add_argument("--task-id", help="原任务 ID（可选别名）")
     f.add_argument("--dir", help="目标目录（默认沿用原任务）")
